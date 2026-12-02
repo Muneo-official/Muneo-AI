@@ -91,3 +91,13 @@ def test_chunk_count_matches_actual_chunks_without_decoding():
         buf = io.BytesIO()
         Image.new("RGB", (width, height)).save(buf, format="PNG")
         assert chunk_count(width, height) == len(prepare_chunks_from_bytes(buf.getvalue())), (width, height)
+
+
+def test_prepare_chunks_from_bytes_only_opens_upload_formats():
+    import pytest
+    from PIL import UnidentifiedImageError
+
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), "white").save(buf, format="GIF")
+    with pytest.raises(UnidentifiedImageError):
+        prepare_chunks_from_bytes(buf.getvalue())

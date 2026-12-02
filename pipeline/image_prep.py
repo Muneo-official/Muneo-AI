@@ -15,6 +15,11 @@ MAX_PARSE_WIDTH = 1400          # 파싱용 최대 너비(px) — 토큰 절약
 SPLIT_HEIGHT_THRESHOLD = 3000   # 이 픽셀 이상이면 분할
 CHUNK_HEIGHT = 2000              # 청크 1개 높이
 CHUNK_OVERLAP = 200              # 청크 간 겹침 (행 잘림 방지, pipeline.parsing.merge_chunk_results가 중복 제거)
+# 업로드 이미지로 받는 형식. Image.open()에 넘겨서 다른 형식의 파서(GIF·TIFF 등)는 아예 돌지 않게 한다 —
+# 형식을 열어 본 뒤에 거절하면 그 파서의 취약점에는 이미 닿은 뒤다.
+# 휴대폰 사진(.jpg)은 보조 이미지가 붙은 MPO로 읽히는데, PIL은 MPO를 JPEG 파서로 연다. 그래서 MPO는 따로 적지 않는다
+# (적으면 PIL이 MPO용 파서를 찾다가 KeyError를 낸다)
+UPLOAD_IMAGE_FORMATS = ("PNG", "JPEG", "WEBP")
 
 
 def resize_for_parse(img: Image.Image) -> Image.Image:
@@ -82,4 +87,4 @@ def prepare_chunks_from_bytes(raw: bytes) -> list[bytes]:
     risk_detector처럼 파일시스템에 먼저 안 쓰고 요청 바디에서 바로 받은 이미지를
     다루는 경로용 — 리사이즈/분할 로직은 prepare_chunks()와 완전히 동일하다.
     """
-    return _prepare_chunks(Image.open(io.BytesIO(raw)).convert("RGB"))
+    return _prepare_chunks(Image.open(io.BytesIO(raw), formats=UPLOAD_IMAGE_FORMATS).convert("RGB"))
