@@ -14,7 +14,7 @@ python-multipart==0.0.32  # app/api/routers/risk_detector.py — File/Form 업�
 
 # MongoDB (Atlas, $vectorSearch)
 motor==3.7.1
-pymongo==4.17.0
+pymongo==4.18.3
 
 # 임베딩 / 리랭킹 (로컬 계산, 외부 API 불필요)
 sentence-transformers==5.7.0
@@ -31,7 +31,7 @@ python-dotenv==1.2.2
 anthropic==1.2.0
 
 # 이미지 전처리 (pipeline/image_prep.py — 파싱 전 리사이즈·청크 분할)
-Pillow==12.3.0
+Pillow==13.0.0
 
 # 크롤링 (pipeline/crawler.py — Selenium 오케스트레이션, pipeline/crawl_parsing.py — HTML 파싱)
 selenium==4.48.0
