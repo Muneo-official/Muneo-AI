@@ -17,7 +17,7 @@ from PIL import Image
 
 from app.schemas.estimate import 건물연식_리터럴, 건물연식_정규화, 방개수_범위, 지역_리터럴, 층수_범위, 평수_범위
 from app.schemas.risk import AnalyzeRiskCommand, SpaceType
-from pipeline.image_prep import chunk_count
+from pipeline.image_prep import UPLOAD_IMAGE_FORMATS, chunk_count
 
 MAX_IMAGES = 10
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -26,8 +26,6 @@ MAX_REQUEST_BYTES = MAX_IMAGES * MAX_FILE_BYTES + 1024 * 1024
 MAX_IMAGE_PIXELS = 50_000_000  # 5천만 화소 휴대폰 사진(8160×6120)까지. 디코딩하면 화소당 3바이트를 쓴다
 MAX_CHUNKS_PER_IMAGE = 8
 MAX_CHUNKS_PER_REQUEST = 20
-# MPO는 보조 이미지(깊이·게인맵)가 붙은 JPEG다 — 휴대폰 사진이 .jpg인데도 PIL에는 이 형식으로 읽힌다
-ALLOWED_IMAGE_FORMATS = ("PNG", "JPEG", "MPO", "WEBP")
 
 MIN_PYEONG, MAX_PYEONG = 평수_범위
 MIN_ROOM_COUNT, MAX_ROOM_COUNT = 방개수_범위
@@ -92,8 +90,9 @@ def _image_size(raw: bytes) -> tuple[int, int]:
         with warnings.catch_warnings():
             # 큰 이미지에 PIL이 내는 경고 — 크기는 아래에서 직접 막는다
             warnings.simplefilter("ignore", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(raw)) as img:
-                image_format, size = img.format, img.size
+            # 허용한 형식의 파서만 돌린다 — 다른 형식은 헤더도 파싱하지 않고 UnidentifiedImageError로 끝난다
+            with Image.open(io.BytesIO(raw), formats=UPLOAD_IMAGE_FORMATS) as img:
+                size = img.size
     except Image.DecompressionBombError:
         raise InputRejected("image_too_large", "이미지가 너무 큽니다. 해상도를 줄여서 다시 올려 주세요.") from None
     except Exception:
@@ -101,8 +100,6 @@ def _image_size(raw: bytes) -> tuple[int, int]:
         raise InputRejected(
             "not_an_image", "이미지 파일만 올릴 수 있습니다(PNG, JPG, WEBP). PDF는 이미지로 바꿔서 올려 주세요."
         ) from None
-    if image_format not in ALLOWED_IMAGE_FORMATS:
-        raise InputRejected("unsupported_format", "PNG, JPG, WEBP 형식의 이미지만 올릴 수 있습니다.")
     return size
 
 

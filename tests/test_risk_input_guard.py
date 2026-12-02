@@ -53,8 +53,23 @@ def test_허용한_형식의_이미지는_통과한다(fmt):
     guard.check_images([_image(fmt=fmt)])
 
 
-def test_허용하지_않은_형식의_이미지는_막는다():
-    assert _reason(guard.check_images, [_image(fmt="GIF")]) == "unsupported_format"
+@pytest.mark.parametrize("fmt", ["GIF", "BMP", "TIFF"])
+def test_허용하지_않은_형식의_이미지는_막는다(fmt):
+    assert _reason(guard.check_images, [_image(fmt=fmt)]) == "not_an_image"
+
+
+@pytest.mark.parametrize("fmt", ["GIF", "TIFF"])
+def test_허용하지_않은_형식은_파서를_돌리지_않는다(fmt, monkeypatch):
+    # 형식 파서가 한 번이라도 불리면 실패 — 헤더 파싱 단계의 취약점에도 닿지 않아야 한다
+    from PIL import Image
+
+    raw = _image(fmt=fmt)
+    Image.init()
+    called = []
+    factory, accept = Image.OPEN[fmt]
+    monkeypatch.setitem(Image.OPEN, fmt, (lambda *a, **k: called.append(fmt) or factory(*a, **k), accept))
+    assert _reason(guard.check_images, [raw]) == "not_an_image"
+    assert called == []
 
 
 @pytest.mark.parametrize("raw", [b"hello world", b"%PDF-1.4 fake pdf body", b"\x89PNG\r\n\x1a\n-but-not-really"])
