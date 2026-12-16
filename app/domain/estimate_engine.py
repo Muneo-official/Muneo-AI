@@ -18,6 +18,7 @@ from sentence_transformers import CrossEncoder, SentenceTransformer
 from starlette.concurrency import run_in_threadpool
 
 from app.core.logging import log_event
+from app.domain.detail_pricing import ancillary_name, detail_areas, price_detail
 from app.repositories.case_repository import CaseRepository
 from pipeline.aggregation import DOOR_CATEGORY, DOOR_SOURCE_CATEGORIES, is_door_item
 from pipeline.categories import FURNITURE_DOOR_KEYWORDS, normalize_category
@@ -26,7 +27,7 @@ from pipeline.categories import FURNITURE_DOOR_KEYWORDS, normalize_category
 # 설정
 # ══════════════════════════════════════════════════════
 
-ENGINE_VERSION     = "1.6.0"  # 저장된 견적의 재현성 추적용 (estimates.engine_version)
+ENGINE_VERSION     = "1.7.0"  # 저장된 견적의 재현성 추적용 (estimates.engine_version)
 TOP_K              = 15   # 최종 유사 사례 수 (리랭킹 이후)
 RERANK_POOL        = 20   # RRF 결합 이후, cross-encoder에 넣을 후보 수
 CASE_TEXT_REQUEST_CAP = 60  # _case_text()의 요청글 트렁케이션 길이. 캡이 넉넉할수록(예: 300)
@@ -588,7 +589,15 @@ class EstimateEngine:
         filtered = [c for c in cases if _coverage(c) >= min_ratio]
         return filtered if len(filtered) >= 3 else cases
 
-    async def collect_line_items(self, cases, 공종들):
+    async def _case_documents(self, cases: list[dict]) -> dict[str, dict]:
+        # 벡터 검색 결과에 이미 들어 있는 명세는 재조회하지 않는다.
+        by_id = {str(c["article_id"]): c for c in cases if c.get("article_id")}
+        missing = [aid for aid, doc in by_id.items() if not doc.get("parsed_estimate")]
+        if missing:
+            by_id.update(await self._cases.find_by_article_ids(missing))
+        return by_id
+
+    async def collect_line_items(self, cases, 공종들, *, docs=None):
         def spec_categories(공종: str) -> list[str]:
             # 품목의 공종은 "창호공사"처럼 견적서 표기일 수도, "창호"처럼 정규화된 이름일 수도 있다(코퍼스는
             # 대부분 뒤쪽이다). 정규화된 이름으로 맞춘다 — 견적서 표기로만 찾으면 명세가 거의 비어서 나온다.
@@ -604,16 +613,11 @@ class EstimateEngine:
         if not target_categories:
             return {}
 
-        amounts = defaultdict(lambda: defaultdict(list))
-
-        article_ids = [str(c.get("article_id", "")) for c in cases if c.get("article_id")]
-        docs = await self._cases.find_by_article_ids(article_ids)
-
-        for case in cases:
-            aid = str(case.get("article_id", ""))
-            data = docs.get(aid)
-            if not data:
-                continue
+        amounts = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+        normalized_labels = set()
+        if docs is None:
+            docs = await self._case_documents(cases)
+        for aid, data in docs.items():
             pe = data.get("parsed_estimate")
             if not pe:
                 continue
@@ -637,24 +641,32 @@ class EstimateEngine:
                 normalized, was_norm = self._normalize_desc(source_cat, desc)
                 if normalized is None:
                     continue
-                amounts[cat][(normalized, was_norm)].append(amt)
+                if not was_norm and (label := ancillary_name(desc)) in {"인건비", "운송비"}:
+                    normalized, was_norm = label, True
+                if was_norm:
+                    normalized_labels.add((cat, normalized))
+                amounts[cat][normalized][aid] += amt
 
         result = {}
         for 공종 in 공종들:
             cats = spec_categories(공종)
             excluded = 공종_EXCLUDE_DESC.get(공종, set())
 
-            merged: dict[tuple, list] = defaultdict(list)
+            # 같은 견적의 같은 품목은 공종 표기가 달라도 금액을 합쳐 한 건으로 센다.
+            merged = defaultdict(lambda: defaultdict(int))
             for cat in cats:
-                for (desc, was_norm), amt_list in amounts.get(cat, {}).items():
+                for desc, by_case in amounts.get(cat, {}).items():
                     if desc in excluded:
                         continue
-                    merged[(desc, was_norm)].extend(amt_list)
+                    for aid, amount in by_case.items():
+                        merged[desc][aid] += amount
 
-            ratio_min = max(2, math.ceil(len(cases) * SPEC_RATIO))
+            ratio_min = max(2, math.ceil(len(docs) * SPEC_RATIO))
 
             items_for_공종: list[dict] = []
-            for (desc, was_norm), amt_list in merged.items():
+            for desc, by_case in merged.items():
+                amt_list = list(by_case.values())
+                was_norm = any((cat, desc) in normalized_labels for cat in cats)
                 min_cases = 2 if was_norm else ratio_min
                 if len(amt_list) < min_cases:
                     continue
@@ -709,6 +721,10 @@ class EstimateEngine:
         도배 = inp.get("도배", {})
         if 도배.get("도배지종류"):
             parts.append(도배["도배지종류"])
+
+        tile = (inp.get("욕실") or {}).get("타일상세")
+        if tile and "욕실" in inp.get("공종", []):
+            parts.extend([tile["원산지"], tile["재질"], tile["규격"]])
 
         parts.append("리모델링")
         return " ".join(p for p in parts if p)
@@ -1059,22 +1075,31 @@ class EstimateEngine:
         if 시공범위 == "전체":
             cases = self._filter_by_scope_coverage(cases, 추출대상_공종들)
 
-        total_costs, cat_costs = self.extract_costs(cases, 추출대상_공종들)
+        areas = detail_areas(inp)
+        일반_공종들 = [g for g in 추출대상_공종들 if g not in areas]
+        total_costs, cat_costs = self.extract_costs(cases, 일반_공종들)
 
-        if not total_costs:
+        if not total_costs and not areas:
             log_event("generate_no_match", level="warning", query=query, 공종=공종들, 평수=inp.get("평수"))
             return {"error": "유사 사례를 찾을 수 없습니다. 조건을 조정해 주세요."}
 
+        docs = await self._case_documents(cases) if 추출대상_공종들 else {}
+        details = {g: price_detail(g, area, inp[g], docs) for g, area in areas.items()}
+        현장_견적_필요 = {g: quote.reason for g, quote in details.items() if quote.reason}
         factor, notes, extra, 마감비율_적용 = self.calc_factors(inp)
+        if details and not 일반_공종들:
+            # 실측 공정의 인건비와 운송비는 이미 사례에 담겨 있다.
+            factor, notes, extra = 1.0, [], 0
+        notes.extend(quote.note for quote in details.values() if quote.note)
 
-        공종_factors = self.calc_공종_factors(inp)
+        공종_factors = self.calc_공종_factors({**inp, "공종": 일반_공종들})
         for 공종, (f, 공종_notes) in 공종_factors.items():
             if 공종 in cat_costs:
                 cat_costs[공종] = [int(v * f) for v in cat_costs[공종]]
             notes.extend(공종_notes)
 
         공종별_범위 = {}
-        for 공종 in 추출대상_공종들:
+        for 공종 in 일반_공종들:
             r = self.cost_range(cat_costs.get(공종, []), max_ratio=1.8)
             if r:
                 공종별_범위[공종] = {
@@ -1082,6 +1107,11 @@ class EstimateEngine:
                     "중간": int(r["중간"] * factor),
                     "최대": int(r["최대"] * factor),
                 }
+
+        if details:
+            for g in 일반_공종들:
+                if g not in 공종별_범위:
+                    현장_견적_필요[g] = "비교할 견적이 부족해 현장 견적이 필요해요."
 
         # 총액의 "중간"은 공종별 중간값의 합이다. 전체 시공도 사례의 총금액으로 내지 않는다 — 총금액에는 요청에
         # 없는 공종(창호·필름 등)과 확장공사, 이윤·보험료가 들어 있어 요청과 무관하게 총액이 높게 나왔다.
@@ -1091,7 +1121,10 @@ class EstimateEngine:
         마감_범위 = None
         마감_비율 = self._coeff("finishing_ratio")
         공종_합_총액 = bool(공종별_범위)
-        if 공종_합_총액:
+        if 현장_견적_필요:
+            # 총액을 알 수 없으면 그에 따른 마감비나 전체 리모델링 금액도 제시하지 않는다.
+            마감비율_적용 = False
+        elif 공종_합_총액:
             # 철거를 요청하지 않았으면 공종 합에 철거공사가 없으므로 철거비를 더한다. 전체 시공에서 철거가 있다고
             # 했으면 참고 사례의 철거 금액을 쓴다 — 평당 보정액은 전체 리모델링의 철거비(코퍼스 중앙값 평당 약
             # 7.8만 원)의 3분의 1이다. 부분 시공에는 전체 리모델링 사례의 철거 금액이 너무 커서 보정액을 쓴다
@@ -1121,6 +1154,9 @@ class EstimateEngine:
                 adj_lo, adj_hi = _total_range(adj_mid, 전체_LO_MARGIN, 전체_HI_MARGIN, len(cases))
             else:
                 adj_lo, adj_hi = _total_range(adj_mid, 부분_LO_MARGIN, 부분_HI_MARGIN, len(cases))
+        elif details:
+            adj_lo = adj_mid = adj_hi = 0
+            공종_합_총액 = True
         elif 시공범위 == "전체":
             # 요청 공종의 금액을 가진 사례가 없을 때만 사례의 총금액으로 낸다
             adj_mid = int(self.cost_range(total_costs)["중간"] * factor) + extra
@@ -1130,6 +1166,15 @@ class EstimateEngine:
             adj_lo = int(r["최소"] * factor) + extra
             adj_mid = int(r["중간"] * factor) + extra
             adj_hi = int(r["최대"] * factor) + extra
+
+        # 일반 공정의 보정과 범위 계산을 끝낸 뒤 실측 공정의 사례 분포를 그대로 더한다.
+        for g, quote in details.items():
+            if quote.amounts:
+                공종별_범위[g] = quote.amounts
+                if not 현장_견적_필요:
+                    adj_lo += quote.amounts["최소"]
+                    adj_mid += quote.amounts["중간"]
+                    adj_hi += quote.amounts["최대"]
 
         # 마감/공과잡비를 사례의 금액으로 내지 못했으면 비율로 낸다. 공종 중간값의 합에는 마감이 없으므로 더하고,
         # 사례의 총금액으로 구한 총액에는 견적서의 기타공사가 대부분 들어 있어 총액 안의 몫으로만 표시한다.
@@ -1156,6 +1201,12 @@ class EstimateEngine:
             total = c.get("total_cost") or 0
             return int(total / size) if size > 0 else 0
 
+        참고_건수 = len(total_costs)
+        if details and not 일반_공종들:
+            matched_ids = set().union(*(quote.case_ids for quote in details.values()))
+            cases = list({str(c["article_id"]): c for c in cases if str(c.get("article_id")) in matched_ids}.values())
+            참고_건수 = len(matched_ids)
+
         참고_사례 = sorted(
             [
                 {
@@ -1171,7 +1222,8 @@ class EstimateEngine:
             key=lambda x: abs(x["평수"] - inp.get("평수", 0))
         )[:5]
 
-        공종별_항목_명세 = await self.collect_line_items(cases, 추출대상_공종들)
+        공종별_항목_명세 = await self.collect_line_items(cases, 일반_공종들, docs=docs)
+        공종별_항목_명세.update({g: quote.items for g, quote in details.items() if quote.items})
 
         if 마감_범위 and 마감_범위["최대"] > 0:
             공종별_범위["마감/공과잡비"] = 마감_범위
@@ -1212,7 +1264,7 @@ class EstimateEngine:
             g for g in 추출대상_공종들
             if g not in 공종별_범위
         ]
-        if 데이터_부족_공종 and 공종_합_총액:
+        if 데이터_부족_공종 and 공종_합_총액 and not 현장_견적_필요:
             notes.append(f"{'·'.join(데이터_부족_공종)} 금액은 참고 사례에 없어 총액에 포함되지 않음")
 
         reference_case_ids = sorted({
@@ -1220,17 +1272,12 @@ class EstimateEngine:
         })
 
         output = {
-            "총_견적_범위": {
-                "최소": adj_lo,
-                "최대": adj_hi,
-                "중간": adj_mid,
-            },
             "공종별_단가_범위": 공종별_범위,
             "공종별_항목_명세": 공종별_항목_명세,
             "보정_적용":    notes,
             "시공범위":     시공범위,
             "선택_공종":    출력_공종들,
-            "참고_사례_수": len(total_costs),
+            "참고_사례_수": 참고_건수,
             "참고_사례":    참고_사례,
             "검색_쿼리":    query,
             "engine_version": ENGINE_VERSION,
@@ -1238,19 +1285,26 @@ class EstimateEngine:
             "reference_case_ids": reference_case_ids,
         }
 
+        if details:
+            output["상세_산정_버전"] = 1
+        if 현장_견적_필요:
+            output["현장_견적_필요"] = 현장_견적_필요
+        else:
+            output["총_견적_범위"] = {"최소": adj_lo, "중간": adj_mid, "최대": adj_hi}
+
         if 데이터_부족_공종:
             output["데이터_부족_공종"] = 데이터_부족_공종
 
         log_event(
             "generate_success",
             query=query,
-            참고_사례_수=len(total_costs),
+            참고_사례_수=참고_건수,
             시공범위=시공범위,
             선택_공종=출력_공종들,
         )
 
         실공종_수 = len([c for c in 공종들 if c != "마감/공과잡비"])
-        if 실공종_수 == 1:
+        if 실공종_수 == 1 and not details:
             if all(self._is_partial_case(c) for c in cases):
                 output["단독시공_주의"] = "단일 공종 요청입니다. 부분 시공 사례에서 해당 공종 비용을 추출하여 산출했습니다."
             else:

@@ -42,20 +42,47 @@ def _트럭접근_정규화(v):
 
 도배_범위_리터럴 = Literal[
     "전체", "거실", "침실", "주방",
-    "침실1", "침실2", "침실3", "침실4", "현관", "벽면",
+    "침실1", "침실2", "침실3", "침실4", "현관", "벽면", "천장",
 ]
+
+실측면적 = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+
+
+class 도배시공면(BaseModel):
+    공간: Literal["전체 공간", "거실", "주방", "침실", "침실1", "침실2", "침실3", "침실4", "현관"]
+    시공면: Literal["벽면+천장", "벽면 전체", "벽 한 면", "천장만", "벽면만"]
+    면적_m2: 실측면적
 
 
 class 도배옵션(BaseModel):
     범위: 도배_범위_리터럴 | list[도배_범위_리터럴] = "전체"
     도배지종류: 옵션값 = "실크벽지"
     초배포함: 옵션값 | None = None
+    상세범위: list[도배시공면] | None = Field(default=None, min_length=1, max_length=10)
+
+    @model_validator(mode="after")
+    def _상세범위_검증(self):
+        if self.상세범위:
+            if self.도배지종류 not in {"실크벽지", "합지벽지", "천연벽지"}:
+                raise ValueError("도배지 종류를 확인해 주세요.")
+            if len({row.공간 for row in self.상세범위}) != len(self.상세범위):
+                raise ValueError("같은 공간은 한 번만 입력해 주세요.")
+        elif "천장" in self.범위:
+            raise ValueError("천장에 도배할 실제 면적을 입력해 주세요.")
+        return self
 
 
 class 마루옵션(BaseModel):
     자재종류: 옵션값 | None = None
     범위: 옵션값 = "전체"
     철거여부: 옵션값 | None = None
+
+
+class 타일시공정보(BaseModel):
+    재질: Literal["도기질", "자기질", "포세린"]
+    규격: Literal["300×300", "300×600", "600×600", "600×1200"]
+    원산지: Literal["국산", "수입"]
+    면적_m2: 실측면적
 
 
 class 욕실옵션(BaseModel):
@@ -65,6 +92,14 @@ class 욕실옵션(BaseModel):
     방수포함: 옵션값 | None = None
     욕조샤워부스: 옵션값 | None = None
     타일등급: 옵션값 | None = None
+    시공범위: Literal["전면 리모델링", "타일 교체"] | None = None
+    타일상세: 타일시공정보 | None = None
+
+    @model_validator(mode="after")
+    def _타일_교체_검증(self):
+        if self.시공범위 == "타일 교체" and self.타일상세 is None:
+            raise ValueError("타일 재질, 규격, 원산지와 시공 면적을 입력해 주세요.")
+        return self
 
 
 class 주방옵션(BaseModel):
@@ -81,7 +116,7 @@ class EstimateRequest(BaseModel):
     공간유형: 공간유형_리터럴 = "아파트"
     평수: int = Field(ge=평수_범위[0], le=평수_범위[1])
     방개수: int = Field(default=3, ge=방개수_범위[0], le=방개수_범위[1])
-    지역: 지역_리터럴 = "서울"
+    지역: Annotated[지역_리터럴, BeforeValidator(lambda v: "지방" if v == "비수도권" else v)] = "서울"
 
     건물연식: Annotated[건물연식_리터럴, BeforeValidator(건물연식_정규화)] = "10~20년"
     자재등급: Literal["일반", "중급", "고급"] = "중급"
@@ -138,7 +173,9 @@ class 참고사례(BaseModel):
 
 
 class EstimateResponse(BaseModel):
-    총_견적_범위: 금액범위
+    총_견적_범위: 금액범위 | None = Field(default=None, exclude_if=lambda v: v is None)
+    상세_산정_버전: Literal[1] | None = Field(default=None, exclude_if=lambda v: v is None)
+    현장_견적_필요: dict[str, str] | None = Field(default=None, exclude_if=lambda v: v is None)
     공종별_단가_범위: dict[str, 금액범위]
     공종별_항목_명세: dict[str, list[dict]]
     보정_적용: list[str]
